@@ -132,7 +132,13 @@ func serve(addr, statePath, sessionKey string) error {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	registerAPI(mux, provider.get)
-	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server := &http.Server{
+		Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout: 120 * time.Second, Protocols: protocols,
+	}
 	fmt.Fprintf(os.Stderr, "teleagent2api listening on http://%s\n", addr)
 	return server.ListenAndServe()
 }
@@ -353,8 +359,8 @@ var upstreamClient = &http.Client{Transport: &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	ForceAttemptHTTP2:     false,
 	TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
-	MaxIdleConns:          100,
-	MaxIdleConnsPerHost:   20,
+	MaxIdleConns:          256,
+	MaxIdleConnsPerHost:   64,
 	MaxConnsPerHost:       100,
 	IdleConnTimeout:       20 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,

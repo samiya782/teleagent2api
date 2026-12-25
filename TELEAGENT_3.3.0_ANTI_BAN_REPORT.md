@@ -458,6 +458,28 @@ ServerHello: TLS 1.2 / TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 - **中收益**：会话/任务/消息 ID 组、`X-Superagent-Forward-*`、`X-Session-Id` 稳定性、系统代理出口。
 - **长期观察项**：官方若改用新版本、上游若开始校验 `Accept-Encoding`/签名版本/请求头顺序、或新增 `thought_signature`/trace 链，需要继续跟进。
 
+### 7.4 并发优化（2026-12-25 追加）
+
+针对“API 并发看起来低于应用内 3 个任务 × 每任务 2–3 路模型调用”的问题，先验证现状，再消除两个串行/连接层因素：
+
+1. **认证缓存快路径**：`authProvider.get()` 改为 `sync.RWMutex`；缓存命中时并发读取 token 指纹，不再在全局互斥锁内逐个读文件。首次加载/换 token 仍只解密一次，保留 `TestAuthProviderSerializesReload` 语义。
+2. **本机 h2c 复用**：`http.Server.Protocols` 同时开启 HTTP/1.1 与 `UnencryptedHTTP2`，支持 h2c 多路复用；普通 HTTP/1.1 客户端行为不变。
+3. **上游连接池**：`MaxIdleConns=256`、`MaxIdleConnsPerHost=64`、`MaxConnsPerHost=100`、`IdleTimeout=120s`，覆盖多任务并发与长流式请求的复用。
+4. **构建基线**：`go.mod` 提升到 `go 1.26.0` 以使用原生 h2c；仍以 Go 1.26.5 构建并保留官方 TLS 参数。
+
+实测（同一台 Windows/WSL 环境，真实上游）：
+
+| 场景 | 并发 | 结果 | 墙钟 |
+|---|---:|---|---:|
+| Linux 反代，非流式 Chat | 12 | 12/12 HTTP 200，均 `PONG` | 2.06s |
+| Linux 反代，流式 Chat | 12 | 12/12 HTTP 200，`PONG` + `[DONE]` | 0.69s |
+| Linux 反代，长回复，不同 session | 6 | 6/6 HTTP 200 | 5.82s |
+| Linux 反代，长回复，同 session | 6 | 6/6 HTTP 200 | 5.66s |
+| h2c 客户端并行 Chat | 12 | 12/12 HTTP/2 200，0.58–0.80s/请求 | 0.89s |
+| Windows 反代（无 env 代理，系统代理 7890） | 12 | 12/12 HTTP 200，均 `PONG` | 2.87s |
+
+结论：系统当前已经能承载远超应用 6–9 路模型的并发；若外部 API 客户端仍表现更低，应优先检查客户端自身的连接池/并发配置，而不是反代服务器。若客户端支持 h2c，单连接也可多路复用；否则多个 HTTP/1.1 连接同样可并发。
+
 ---
 
 ## 八、验证结果

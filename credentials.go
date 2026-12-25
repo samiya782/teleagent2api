@@ -187,7 +187,7 @@ type authProvider struct {
 	sessionKey string
 	manual     bool
 
-	mu            sync.Mutex
+	mu            sync.RWMutex
 	desktop       *desktopSource
 	fingerprint   string
 	lastFullCheck time.Time
@@ -216,8 +216,23 @@ func (p *authProvider) get() (authState, error) {
 		// Explicit web-token files support external replacement on every call.
 		return loadState(p.path, p.sessionKey)
 	}
+	p.mu.RLock()
+	desktop := p.desktop
+	fingerprint := p.fingerprint
+	lastCheck := p.lastFullCheck
+	p.mu.RUnlock()
+	if desktop != nil && time.Since(lastCheck) < 5*time.Minute && !jwtExpired(desktop.State.Token) {
+		if current, err := tokenFileFingerprint(desktop.TokenPath); err == nil && current == fingerprint {
+			return desktop.State, nil
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.desktop != nil && time.Since(p.lastFullCheck) < 5*time.Minute && !jwtExpired(p.desktop.State.Token) {
+		if current, err := tokenFileFingerprint(p.desktop.TokenPath); err == nil && current == p.fingerprint {
+			return p.desktop.State, nil
+		}
+	}
 	src, cached, desktopErr := p.currentDesktop()
 	if desktopErr == nil {
 		if cached {

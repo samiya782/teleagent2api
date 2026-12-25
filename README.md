@@ -23,6 +23,7 @@
 - 补齐 `User-Agent: super-agent/1.0`、内置占位 `Authorization`、`X-Route-Target: ops-gateway`、`X-Device-Os-Version`、`X-Teleai-*`、`X-Superagent-Forward-*`、ULID 请求/消息/任务 ID、会话 ID 和同一枚 UUID nonce/timestamp。
 - 请求体保留文本消息为字符串，并按官方格式发送 `tool_stream: true`、`stream_options.include_usage` 和默认 `tool_choice: auto`。
 - Windows 未显式设置代理环境变量时，读取当前用户的系统代理配置，使反代与官方客户端走同一出口。
+- 本机 API 监听同时支持 HTTP/1.1 与 h2c（HTTP/2 明文多路复用）；认证缓存走无锁读快路径，上游连接池按并发流式请求放大。
 
 ### 启动
 
