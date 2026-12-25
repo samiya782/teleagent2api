@@ -1,3 +1,6 @@
+//go:debug tlssecpmlkem=0
+//go:debug tlsmlkem=1
+
 package main
 
 import (
@@ -8,6 +11,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -24,11 +29,16 @@ import (
 )
 
 const (
-	appVersion   = "3.0.0-rc.1"
-	upstreamHost = "https://agent.teleai.com.cn"
-	apiPrefix    = "/superCowork/sapi"
-	chatPath     = apiPrefix + "/api/v1/chat/completions"
-	authPrefix   = "superagent-auth-v1"
+	appVersion      = "3.3.0"
+	upstreamHost    = "https://agent.teleai.com.cn"
+	apiPrefix       = "/superCowork/sapi"
+	chatPath        = apiPrefix + "/api/v1/chat/completions"
+	authPrefix      = "superagent-auth-v1"
+	clientUserAgent = "super-agent/1.0"
+	routeTarget     = "ops-gateway"
+	clientBearer    = "sk-qvp4m6h9g20uM6PgYP7E"
+	ulidAlphabet    = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	sessionAlphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
 
 type authState struct {
@@ -38,6 +48,8 @@ type authState struct {
 	OSType     string `json:"-"`
 	DeviceOS   string `json:"-"`
 	ClientType string `json:"-"`
+	AppVersion string `json:"-"`
+	OSVersion  string `json:"-"`
 }
 
 type encryptedAuth struct {
@@ -89,6 +101,7 @@ type chatRequest struct {
 }
 
 func main() {
+	applySystemProxyEnv()
 	addr := flag.String("addr", "127.0.0.1:8787", "listen address")
 	statePath := flag.String("auth-state", "", "encrypted auth state JSON path")
 	sessionKey := flag.String("session-key", "", "local session key; prefer TELEAGENT_SESSION_KEY")
@@ -107,8 +120,9 @@ func serve(addr, statePath, sessionKey string) error {
 	if host != "127.0.0.1" && host != "localhost" {
 		return errors.New("refusing non-loopback listen address")
 	}
-	if _, err := loadState(statePath, sessionKey); err != nil {
-		return fmt.Errorf("logged-in TeleAgent auth state not found: %w", err)
+	provider, err := newAuthProvider(statePath, sessionKey)
+	if err != nil {
+		return fmt.Errorf("logged-in TeleAgent auth state not found: %w", errors.New(redactSecrets(err.Error())))
 	}
 	if statePath == "" && sessionKey == "" && os.Getenv("TELEAGENT_AUTH_STATE_FILE") == "" && os.Getenv("TELEAGENT_SESSION_KEY") == "" && os.Getenv(webTokenFileEnv) == "" {
 		startRenewal()
@@ -117,7 +131,7 @@ func serve(addr, statePath, sessionKey string) error {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	registerAPI(mux, func() (authState, error) { return loadState(statePath, sessionKey) })
+	registerAPI(mux, provider.get)
 	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	fmt.Fprintf(os.Stderr, "teleagent2api listening on http://%s\n", addr)
 	return server.ListenAndServe()
@@ -130,6 +144,7 @@ func loadState(path, sessionKey string) (authState, error) {
 			return authState{}, err
 		}
 		applyDesktopProfile(&state, "")
+		state.AppVersion = appVersion
 		return state, nil
 	}
 	if webTokenPath := os.Getenv(webTokenFileEnv); webTokenPath != "" {
@@ -249,6 +264,9 @@ func buildUpstreamBody(req chatRequest) ([]byte, error) {
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = json.RawMessage(req.Tools)
+		if len(req.ToolChoice) == 0 {
+			body["tool_choice"] = "auto"
+		}
 	}
 	if len(req.ToolChoice) > 0 {
 		body["tool_choice"] = json.RawMessage(req.ToolChoice)
@@ -259,13 +277,19 @@ func buildUpstreamBody(req chatRequest) ([]byte, error) {
 	if len(req.ChatTemplateKwargs) > 0 {
 		body["chat_template_kwargs"] = json.RawMessage(req.ChatTemplateKwargs)
 	}
+	body["tool_stream"] = true
+	if len(req.StreamOptions) > 0 {
+		body["stream_options"] = json.RawMessage(req.StreamOptions)
+	} else {
+		body["stream_options"] = map[string]any{"include_usage": true}
+	}
 	return json.Marshal(body)
 }
 
 func normalizeContent(raw json.RawMessage) (any, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return []contentPart{{Type: "text", Text: text}}, nil
+		return text, nil
 	}
 	var parts []contentPart
 	if err := json.Unmarshal(raw, &parts); err == nil {
@@ -325,10 +349,23 @@ func proxyChat(w http.ResponseWriter, r *http.Request, state authState, body []b
 	}
 }
 
+var upstreamClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	ForceAttemptHTTP2:     false,
+	TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+	MaxIdleConns:          100,
+	MaxIdleConnsPerHost:   20,
+	MaxConnsPerHost:       100,
+	IdleConnTimeout:       20 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+	ResponseHeaderTimeout: 120 * time.Second,
+}}
+
 func signedRequest(r *http.Request, state authState, method, path string, body []byte) (*http.Response, error) {
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
-	nonce := newNonce()
-	headers := sign(state, method, path, body, timestamp, nonce, appVersion)
+	nonce := newUUID()
+	headers := sign(state, method, path, body, timestamp, nonce, state.AppVersion)
 	req, err := http.NewRequestWithContext(r.Context(), method, upstreamHost+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -349,13 +386,105 @@ func signedRequest(r *http.Request, state authState, method, path string, body [
 			osType, deviceOS, client = "Windows", "windows", "desktop"
 		}
 	}
-	req.Header.Set("X-OS-Type", osType)
-	req.Header.Set("X-Device-Os", deviceOS)
-	req.Header.Set("X-Teleai-Client-Type", client)
-	return http.DefaultClient.Do(req)
+	if client == "desktop" && method == http.MethodPost && path == chatPath {
+		setOfficialChatHeaders(req, state, body, timestamp, nonce)
+	} else {
+		req.Header.Set("X-OS-Type", osType)
+		req.Header.Set("X-Device-Os", deviceOS)
+		req.Header.Set("X-Teleai-Client-Type", client)
+	}
+	return upstreamClient.Do(req)
+}
+
+func setOfficialChatHeaders(req *http.Request, state authState, body []byte, timestamp, nonce string) {
+	version := state.AppVersion
+	if version == "" {
+		version = appVersion
+	}
+	sessionID := sessionIDForBody(body)
+	req.Header.Set("User-Agent", clientUserAgent)
+	req.Header.Set("Authorization", "Bearer "+clientBearer)
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Connection", "keep-alive")
+	req.Header.Set("X-Route-Target", routeTarget)
+	req.Header.Set("X-Device-Os", state.OSType)
+	req.Header.Set("X-Device-Os-Version", state.OSVersion)
+	req.Header.Set("X-App-Version", version)
+	req.Header.Set("X-Teleai-Client-Type", state.ClientType)
+	req.Header.Set("X-Teleai-Run-Unit-Type", "agent_loop")
+	req.Header.Set("X-Teleai-Root-Session-Id", sessionID)
+	req.Header.Set("X-Session-Id", sessionID)
+	req.Header.Set("X-Teleai-Query-Id", "q_"+newULID())
+	req.Header.Set("X-Teleai-Upstream-Request-Id", newUUID())
+	req.Header.Set("X-Request-Id", newULID())
+	req.Header.Set("X-Message-Id", "msg_"+newULID())
+	req.Header.Set("X-Nonce", nonce)
+	req.Header.Set("X-Timestamp", timestamp)
+	req.Header.Set("X-Superagent-Forward-Control-Client-Type", state.ClientType)
+	req.Header.Set("X-Superagent-Forward-Control-Client-Version", version)
+	req.Header.Set("X-Superagent-Forward-Control-Device-Id", state.DeviceID)
+	req.Header.Set("X-Superagent-Forward-Control-Device-Os", state.DeviceOS)
+	req.Header.Set("X-Superagent-Forward-Control-Device-Os-Version", state.OSVersion)
+	req.Header.Set("X-Superagent-Forward-Experience-Improvement", "true")
+	req.Header.Set("X-Superagent-Forward-Task-Id", newULID())
+}
+
+func sessionIDForBody(body []byte) string {
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	h := sha256.New()
+	if json.Unmarshal(body, &req) == nil {
+		for _, m := range req.Messages {
+			if m.Role != "system" && m.Role != "user" {
+				continue
+			}
+			h.Write([]byte(m.Role))
+			h.Write([]byte{0})
+			h.Write(m.Content)
+			h.Write([]byte{0})
+			if m.Role == "user" {
+				break
+			}
+		}
+	}
+	sum := h.Sum(nil)
+	if len(req.Messages) == 0 {
+		return "ses_" + baseN(newNonce(), sessionAlphabet, 22)
+	}
+	return "ses_" + baseN(string(sum), sessionAlphabet, 22)
+}
+
+func newULID() string {
+	var b [16]byte
+	ms := uint64(time.Now().UnixMilli())
+	for i := 5; i >= 0; i-- {
+		b[i] = byte(ms)
+		ms >>= 8
+	}
+	_, _ = rand.Read(b[6:])
+	return baseN(string(b[:]), ulidAlphabet, 26)
+}
+
+func baseN(data string, alphabet string, width int) string {
+	x := new(big.Int).SetBytes([]byte(data))
+	base := big.NewInt(int64(len(alphabet)))
+	rem := new(big.Int)
+	out := make([]byte, width)
+	for i := width - 1; i >= 0; i-- {
+		x.QuoRem(x, base, rem)
+		out[i] = alphabet[rem.Int64()]
+	}
+	return string(out)
 }
 
 func sign(state authState, method, uri string, body []byte, timestamp, nonce, version string) map[string]string {
+	if version == "" {
+		version = appVersion
+	}
 	bodyHash := hex.EncodeToString(sum256(body))
 	payloadHash := hmacHex(jwtThirdSegment(state.Token), strings.Join([]string{authPrefix, state.Token, state.InstallID, timestamp, nonce}, "/"))
 	signature := hmacHex(payloadHash, strings.Join([]string{

@@ -84,6 +84,7 @@ func renewDesktop(ctx context.Context, src desktopSource, client *http.Client, n
 	record.OSType = src.State.OSType
 	record.DeviceOS = src.State.DeviceOS
 	record.ClientType = src.State.ClientType
+	record.AppVersion = src.State.AppVersion
 	next, expiresAt, absolute, err := requestRefresh(ctx, client, base, record, now)
 	if err != nil {
 		return "", err
@@ -140,8 +141,8 @@ func postRefresh(ctx context.Context, client *http.Client, base string, state au
 	req.Header.Set("Content-Type", "application/json")
 	if signed {
 		timestamp := fmt.Sprintf("%d", time.Now().Unix())
-		nonce := newNonce()
-		for key, value := range sign(state, http.MethodPost, refreshPath, []byte{}, timestamp, nonce, appVersion) {
+		nonce := newUUID()
+		for key, value := range sign(state, http.MethodPost, refreshPath, []byte{}, timestamp, nonce, state.AppVersion) {
 			req.Header.Set(key, value)
 		}
 		req.Header.Set("X-Timestamp", timestamp)
@@ -161,7 +162,7 @@ func postRefresh(ctx context.Context, client *http.Client, base string, state au
 		req.Header.Set("X-Token", state.Token)
 		req.Header.Set("X-Timestamp", timestamp)
 		req.Header.Set("X-Nonce", newUUID())
-		req.Header.Set("X-App-Version", appVersion)
+		req.Header.Set("X-App-Version", state.AppVersion)
 		if state.OSType != "" {
 			req.Header.Set("X-OS-Type", state.OSType)
 		}

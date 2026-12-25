@@ -1,6 +1,6 @@
 # teleagent2api
 
-把本机已经登录的 TeleAgent 3.0.0-rc.1 转成只监听本机的 OpenAI 和 Anthropic 兼容网关。
+把本机已经登录的 TeleAgent 3.3.0 转成只监听本机的 OpenAI 和 Anthropic 兼容网关。
 
 它不实现天翼账号登录，也不接收手机号或验证码。程序只读取当前平台上 TeleAgent 已保存的登录状态，并代发官方模型请求。
 
@@ -8,17 +8,52 @@
 
 | 平台 | 零配置 | 实测 |
 |---|---|---|
-| Linux / WSL | 可以。读取 `local-key` 与 `token.json` | `/health`、模型列表、流式对话、三个模型、工具调用及工具结果回传通过 |
-| Windows | 可以。`scheme=safe_storage` 用当前用户的 DPAPI 解开 `Local State` 里的 `os_crypt` 密钥，再解 `v10` 密文 | 用本机 Windows 登录态签名后，`user_info`、模型目录和 `chat-flash` 流式对话返回 HTTP 200 |
+| Linux / WSL | 可以。读取 `local-key` 与 `token.json` | 3.3.0 模型目录、流式/非流式对话、Anthropic Messages、Responses、工具调用及工具结果回传通过 |
+| Windows | 可以。`scheme=safe_storage` 用当前用户的 DPAPI 解开 `Local State` 里的 `os_crypt` 密钥，再解 `v10` 密文 | 3.3.0 原生进程实测 `health`、模型目录、Chat Completions、Anthropic Messages、Responses 与工具调用通过；无环境变量时自动继承 Windows 系统代理 |
 | 网页 | 桌面 `token.json` 不存在或已过期时，读取 TeleAgent 与 Chrome / Edge 里的 `operationToken` 或 `x-token` | 桌面程序里的这枚 Cookie 与桌面 JWT 是同一枚。浏览器里过期的 Cookie 不会拿来签名 |
 
 ## 运行
 
+### 客户端流量对齐
+
+网关按 TeleAgent 3.3.0 运行时的真实请求构造上游请求：
+
+- 使用官方 Go 运行时的 HTTP/1.1 出站（无 ALPN），以 Go 1.26.5 构建并设置 `tlsmlkem=1`、`tlssecpmlkem=0`，ClientHello JA3 与官方任务运行时一致。
+- 动态读取 `updater.json` 的稳定版本号作为 `X-App-Version` 和转发控制版本，不再固定为旧版本。
+- 补齐 `User-Agent: super-agent/1.0`、内置占位 `Authorization`、`X-Route-Target: ops-gateway`、`X-Device-Os-Version`、`X-Teleai-*`、`X-Superagent-Forward-*`、ULID 请求/消息/任务 ID、会话 ID 和同一枚 UUID nonce/timestamp。
+- 请求体保留文本消息为字符串，并按官方格式发送 `tool_stream: true`、`stream_options.include_usage` 和默认 `tool_choice: auto`。
+- Windows 未显式设置代理环境变量时，读取当前用户的系统代理配置，使反代与官方客户端走同一出口。
+
+### 启动
+
 要求本机 TeleAgent 已登录。只允许监听回环地址。
 
+Windows 可直接运行仓库中的 `teleagent2api.exe`，不需要安装 Go、Python 或 PowerShell：
+
+```powershell
+$env:TELEAGENT_REFRESH = '0'  # 手动测试时关闭自动续期
+.\teleagent2api.exe -addr 127.0.0.1:8787
+```
+
+Windows 版本使用当前用户的 DPAPI 原生解密登录态，按 `current-owner.json` 选择当前账号，并缓存已解密的凭据。Token 文件变化后立即重载；账号和客户端版本每 5 分钟复查。`updater.json` 中有稳定版本号时，用它作为请求签名中的客户端版本。续期写回使用 Windows 原生替换操作。
+
+从源码构建（建议 Go 1.26.5，以保持与官方运行时的 TLS 指纹一致）：
+
 ```bash
-go build -o teleagent2api .
-./teleagent2api -addr 127.0.0.1:8787
+GOTOOLCHAIN=go1.26.5 go build -o teleagent2api .
+GOOS=windows GOARCH=amd64 GOTOOLCHAIN=go1.26.5 go build -o teleagent2api.exe .
+```
+
+Windows PowerShell：
+
+```powershell
+$env:CGO_ENABLED = '0'
+go build -trimpath -ldflags='-s -w' -o teleagent2api.exe .
+```
+
+```powershell
+$env:TELEAGENT_REFRESH = '0'
+.\teleagent2api.exe -addr 127.0.0.1:8787
 ```
 
 Linux 自动搜索：
@@ -158,7 +193,7 @@ GET /superCowork/sapi/api/v1/model-options?language=zh-CN
 
 - 只监听 `127.0.0.1` 或 `localhost`。
 - 不代发短信、不复现 `open.e.189.cn` 登录。
-- 不从安装包提取内置占位 key。
+- 内置占位 Bearer 是客户端公共占位值，不是账号令牌；真实账号凭据仍只来自本机登录态。
 - 凭据只留在用户本机。
 - 请求体上限为 8 MiB。
 

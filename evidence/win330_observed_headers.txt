@@ -1,0 +1,37 @@
+POST /superCowork/sapi/api/v1/chat/completions HTTP/1.1
+Host: agent.teleai.com.cn
+User-Agent: super-agent/1.0
+Accept: text/event-stream
+Accept-Encoding: gzip, deflate, br
+Authorization: Bearer sk-qvp4m6h9g20uM6PgYP7E
+Cache-Control: no-cache
+Connection: keep-alive
+Content-Type: application/json
+X-App-Version: 3.3.0
+X-Device-Os: Windows
+X-Device-Os-Version: 10.0.26200
+X-Message-Id: msg_<ULID>
+X-Nonce: <uuid>
+X-Request-Id: <ULID>
+X-Route-Target: ops-gateway
+X-Session-Id: ses_<id>
+X-Superagent-Device-Id: <device-id>
+X-Superagent-Forward-Control-Client-Type: desktop
+X-Superagent-Forward-Control-Client-Version: 3.3.0
+X-Superagent-Forward-Control-Device-Id: <device-id>
+X-Superagent-Forward-Control-Device-Os: windows
+X-Superagent-Forward-Control-Device-Os-Version: 10.0.26200
+X-Superagent-Forward-Experience-Improvement: true
+X-Superagent-Forward-Task-Id: <ULID>
+X-Superagent-Install-Id: <install-id>
+X-Superagent-Nonce: <same uuid>
+X-Superagent-Sign-Version: v1
+X-Superagent-Signature: <64-hex>
+X-Superagent-Timestamp: <unix>
+X-Teleai-Client-Type: desktop
+X-Teleai-Query-Id: q_<ULID>
+X-Teleai-Root-Session-Id: ses_<id>
+X-Teleai-Run-Unit-Type: agent_loop
+X-Teleai-Upstream-Request-Id: <uuid>
+X-Timestamp: <unix>
+X-Token: <tenant>:<redacted JWT>

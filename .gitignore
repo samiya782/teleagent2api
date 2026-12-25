@@ -1,2 +1,5 @@
 /teleagent2api
 /TeleAgent-*.deb
+
+__pycache__/
+*:Zone.Identifier

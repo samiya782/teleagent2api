@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +27,17 @@ import (
 type desktopSource struct {
 	State     authState
 	TokenPath string
+}
+
+type desktopCandidate struct {
+	desktopSource
+	exp int64
+}
+
+var errDesktopTokenNotFound = errors.New("owner token not found")
+
+type currentOwner struct {
+	OwnerDir string `json:"ownerDir"`
 }
 
 func loadDesktopState() (authState, error) {
@@ -56,6 +68,7 @@ func loadDesktopSource() (desktopSource, error) {
 }
 
 func loadDesktopFrom(roots []string) (desktopSource, error) {
+	var best desktopCandidate
 	var last error
 	for _, root := range roots {
 		device, err := readDeviceMetaFile(filepath.Join(root, "app-auth", "device-meta.json"))
@@ -63,15 +76,33 @@ func loadDesktopFrom(roots []string) (desktopSource, error) {
 			last = err
 			continue
 		}
-		matches, _ := filepath.Glob(filepath.Join(root, "users", "*", "app-auth", "token.json"))
-		if len(matches) == 0 {
-			last = errors.New("owner token not found")
+		tokenPaths, current := desktopTokenPaths(root)
+		if len(tokenPaths) == 0 {
+			last = errDesktopTokenNotFound
 			continue
 		}
-		for _, tokenPath := range matches {
+		var rootBest desktopCandidate
+		for _, tokenPath := range tokenPaths {
+			info, err := os.Stat(tokenPath)
+			if err != nil {
+				last = err
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
 			state, err := decryptOwnerToken(tokenPath, device)
 			if err != nil {
 				last = err
+				continue
+			}
+			if state.InstallID == "" || state.DeviceID == "" {
+				last = errors.New("incomplete desktop auth state")
+				continue
+			}
+			exp, valid := jwtExpiry(state.Token)
+			if !valid {
+				last = errors.New("invalid owner token")
 				continue
 			}
 			if jwtExpired(state.Token) {
@@ -79,13 +110,158 @@ func loadDesktopFrom(roots []string) (desktopSource, error) {
 				continue
 			}
 			applyDesktopProfile(&state, root)
-			return desktopSource{State: state, TokenPath: tokenPath}, nil
+			state.AppVersion = desktopAppVersion(root)
+			candidate := desktopCandidate{desktopSource: desktopSource{
+				State: state, TokenPath: tokenPath,
+			}, exp: exp}
+			if rootBest.TokenPath == "" || candidate.exp > rootBest.exp {
+				rootBest = candidate
+			}
+			// A current owner is authoritative within its data root. An expired
+			// token must not silently select a different logged-in account.
+			if current {
+				break
+			}
+		}
+		if rootBest.TokenPath != "" && (best.TokenPath == "" || rootBest.exp > best.exp) {
+			best = rootBest
 		}
 	}
+	if best.TokenPath != "" {
+		return best.desktopSource, nil
+	}
 	if last == nil {
-		last = errors.New("owner token not found")
+		last = errDesktopTokenNotFound
 	}
 	return desktopSource{}, last
+}
+
+func desktopTokenPaths(root string) ([]string, bool) {
+	var owner currentOwner
+	if raw, err := os.ReadFile(filepath.Join(root, "current-owner.json")); err == nil &&
+		json.Unmarshal(raw, &owner) == nil && validOwnerDir(owner.OwnerDir) {
+		path := filepath.Join(root, "users", owner.OwnerDir, "app-auth", "token.json")
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return []string{path}, true
+		}
+	}
+	matches, _ := filepath.Glob(filepath.Join(root, "users", "*", "app-auth", "token.json"))
+	return matches, false
+}
+
+func validOwnerDir(owner string) bool {
+	return owner != "" && owner == filepath.Base(owner) && owner != "." && owner != ".." &&
+		!strings.ContainsAny(owner, `/\`)
+}
+
+func desktopAppVersion(root string) string {
+	raw, err := os.ReadFile(filepath.Join(root, "updater.json"))
+	if err != nil {
+		return appVersion
+	}
+	var updater struct {
+		LastVersion string `json:"lastVersion"`
+	}
+	if json.Unmarshal(raw, &updater) != nil {
+		return appVersion
+	}
+	parts := strings.Split(strings.TrimSpace(updater.LastVersion), ".")
+	if len(parts) != 3 {
+		return appVersion
+	}
+	for _, part := range parts {
+		if part == "" {
+			return appVersion
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return appVersion
+			}
+		}
+	}
+	return updater.LastVersion
+}
+
+type authProvider struct {
+	path       string
+	sessionKey string
+	manual     bool
+
+	mu            sync.Mutex
+	desktop       *desktopSource
+	fingerprint   string
+	lastFullCheck time.Time
+	loadDesktop   func() (desktopSource, error)
+	loadWeb       func() (authState, error)
+}
+
+func newAuthProvider(path, sessionKey string) (*authProvider, error) {
+	p := &authProvider{
+		path: path, sessionKey: sessionKey,
+		manual: path != "" || sessionKey != "" || os.Getenv("TELEAGENT_AUTH_STATE_FILE") != "" ||
+			os.Getenv("TELEAGENT_SESSION_KEY") != "" || os.Getenv(webTokenFileEnv) != "",
+		loadDesktop: loadDesktopSource,
+		loadWeb:     loadWebState,
+	}
+	if p.manual {
+		_, err := loadState(path, sessionKey)
+		return p, err
+	}
+	_, err := p.get()
+	return p, err
+}
+
+func (p *authProvider) get() (authState, error) {
+	if p.manual {
+		// Explicit web-token files support external replacement on every call.
+		return loadState(p.path, p.sessionKey)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	src, cached, desktopErr := p.currentDesktop()
+	if desktopErr == nil {
+		if cached {
+			return src.State, nil
+		}
+		return src.State, p.remember(src)
+	}
+	if p.loadWeb != nil {
+		web, webErr := p.loadWeb()
+		if webErr == nil {
+			return web, nil
+		}
+		desktopErr = errors.Join(desktopErr, webErr)
+	}
+	return authState{}, desktopErr
+}
+
+func (p *authProvider) currentDesktop() (desktopSource, bool, error) {
+	if p.desktop != nil && time.Since(p.lastFullCheck) < 5*time.Minute && !jwtExpired(p.desktop.State.Token) {
+		fingerprint, err := tokenFileFingerprint(p.desktop.TokenPath)
+		if err == nil && fingerprint == p.fingerprint {
+			return *p.desktop, true, nil
+		}
+	}
+	src, err := p.loadDesktop()
+	return src, false, err
+}
+
+func (p *authProvider) remember(src desktopSource) error {
+	fingerprint, err := tokenFileFingerprint(src.TokenPath)
+	if err != nil {
+		return err
+	}
+	p.desktop, p.fingerprint, p.lastFullCheck = &src, fingerprint, time.Now()
+	return nil
+}
+
+func tokenFileFingerprint(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return string(sum[:]), nil
 }
 
 func wslWindowsDataRoot() string {
@@ -152,6 +328,7 @@ func webState(token string) authState {
 	device.OSType = "Web"
 	device.DeviceOS = "web"
 	device.ClientType = "web"
+	device.AppVersion = appVersion
 	return device
 }
 
@@ -492,8 +669,8 @@ func replaceAuthFile(path string, raw []byte) error {
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	// Rename replaces the destination in one operation. If it fails, leave the existing file in place.
-	return os.Rename(f.Name(), path)
+	// Replace the existing token without exposing a partially written file.
+	return replaceFile(f.Name(), path)
 }
 
 func renewalSchedulePath(tokenPath string) string {
@@ -620,7 +797,7 @@ func openV10(key, payload []byte) ([]byte, error) {
 }
 
 func applyDesktopProfile(state *authState, root string) {
-	if isWindowsRoot(root) {
+	if runtime.GOOS == "windows" || isWindowsRoot(root) {
 		state.OSType = "Windows"
 		state.DeviceOS = "windows"
 	} else {
@@ -628,6 +805,10 @@ func applyDesktopProfile(state *authState, root string) {
 		state.DeviceOS = "linux"
 	}
 	state.ClientType = "desktop"
+	state.OSVersion = hostOSVersion()
+	if state.AppVersion == "" {
+		state.AppVersion = appVersion
+	}
 }
 
 func isWindowsRoot(root string) bool {

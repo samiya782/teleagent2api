@@ -50,9 +50,9 @@ func TestDecryptRoundTrip(t *testing.T) {
 	sealed := gcm.Seal(nil, iv, plain, nil)
 	tag := sealed[len(sealed)-gcm.Overhead():]
 	enc := encryptedAuth{
-		Version: "v1",
-		IV: base64.RawURLEncoding.EncodeToString(iv),
-		Tag: base64.RawURLEncoding.EncodeToString(tag),
+		Version:    "v1",
+		IV:         base64.RawURLEncoding.EncodeToString(iv),
+		Tag:        base64.RawURLEncoding.EncodeToString(tag),
 		Ciphertext: base64.RawURLEncoding.EncodeToString(sealed[:len(sealed)-len(tag)]),
 	}
 	got, err := decrypt(enc, keyText)

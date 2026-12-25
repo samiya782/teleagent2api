@@ -1,0 +1,18 @@
+:T 0
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null,"logprobs":null}],"created":1798194551,"id":"c08f994c-492a-4563-b2b2-6cc4f0e43239","model":"chat-pro","object":"chat.completion.chunk","usage":null}
+
+:T 63
+data: {"choices":[{"index":0,"delta":{"role":null,"content":"PONG"},"finish_reason":null,"logprobs":null}],"created":1798194551,"id":"c08f994c-492a-4563-b2b2-6cc4f0e43239","model":"chat-pro","object":"chat.completion.chunk","usage":null}
+
+:T 66
+data: {"choices":[{"index":0,"delta":{"role":null,"content":null},"finish_reason":"stop","logprobs":null,"matched_stop":1}],"created":1798194551,"id":"c08f994c-492a-4563-b2b2-6cc4f0e43239","model":"chat-pro","object":"chat.completion.chunk","usage":null}
+
+:T 66
+data: {"choices":[],"created":1798194551,"id":"c08f994c-492a-4563-b2b2-6cc4f0e43239","model":"chat-pro","object":"chat.completion.chunk","sglext":{"cached_tokens_details":{"device":6144,"host":0}},"usage":null}
+
+:T 66
+data: {"choices":[],"created":1798194551,"id":"c08f994c-492a-4563-b2b2-6cc4f0e43239","model":"chat-pro","object":"chat.completion.chunk","usage":{"prompt_tokens":40629,"completion_tokens":4,"total_tokens":40633,"prompt_tokens_details":{"cached_tokens":6144},"reasoning_tokens":1}}
+
+:T 66
+data: [DONE]
+

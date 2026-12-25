@@ -101,7 +101,7 @@ func TestRenewPersistsNewToken(t *testing.T) {
 	defer server.Close()
 	now := time.Date(2026, 11, 16, 9, 0, 0, 0, time.Local)
 	status, err := renewDesktop(context.Background(), desktopSource{
-		State:     authState{Token: oldToken, DeviceID: "device", InstallID: "install", OSType: "Linux", DeviceOS: "linux", ClientType: "desktop"},
+		State:     authState{Token: oldToken, DeviceID: "device", InstallID: "install", OSType: "Linux", DeviceOS: "linux", ClientType: "desktop", AppVersion: appVersion},
 		TokenPath: path,
 	}, server.Client(), now, server.URL)
 	if err != nil {
@@ -152,7 +152,7 @@ func writeLocalOwner(t *testing.T, dir, token string, generation int64) string {
 		t.Fatal(err)
 	}
 	if err := writeOwnerTokenFile(path, ownerTokenFile{
-		Version: 1, EncryptedToken: enc, Encrypted: false, Scheme: "local", EncryptedMeta: encMeta,
+		Version: 1, EncryptedToken: enc, Encrypted: true, Scheme: "local", EncryptedMeta: encMeta,
 	}); err != nil {
 		t.Fatal(err)
 	}
