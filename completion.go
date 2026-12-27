@@ -128,14 +128,17 @@ func (c *completion) chatJSON() fields {
 	}
 }
 
-func proxyCompatible(w http.ResponseWriter, r *http.Request, state authState, req chatRequest, body []byte, format apiFormat) {
-	resp, err := signedRequest(r, state, http.MethodPost, chatPath, body)
+func proxyCompatible(w http.ResponseWriter, r *http.Request, state authState, req chatRequest, body []byte, format apiFormat, load func() (authState, error)) {
+	resp, err := signedRequest(r, state, http.MethodPost, chatPath, body, load)
 	if err != nil {
 		writeAPIError(w, format, http.StatusBadGateway, "upstream unavailable")
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		writeAPIError(w, format, resp.StatusCode, "upstream rejected the completion")
 		return
 	}

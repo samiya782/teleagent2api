@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -30,21 +31,22 @@ import (
 
 const (
 	appVersion      = "3.3.0"
-	upstreamHost    = "https://agent.teleai.com.cn"
 	apiPrefix       = "/superCowork/sapi"
 	chatPath        = apiPrefix + "/api/v1/chat/completions"
 	authPrefix      = "superagent-auth-v1"
 	clientUserAgent = "super-agent/1.0"
 	routeTarget     = "ops-gateway"
 	clientBearer    = "sk-qvp4m6h9g20uM6PgYP7E"
-	ulidAlphabet    = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 	sessionAlphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
+
+var upstreamHost = "https://agent.teleai.com.cn"
 
 type authState struct {
 	Token      string `json:"token"`
 	DeviceID   string `json:"deviceId"`
 	InstallID  string `json:"installId"`
+	DataDir    string `json:"-"`
 	OSType     string `json:"-"`
 	DeviceOS   string `json:"-"`
 	ClientType string `json:"-"`
@@ -129,7 +131,13 @@ func serve(addr, statePath, sessionKey string) error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		payload := map[string]string{"status": "ok"}
+		if state, err := provider.get(); err == nil {
+			payload["client_version"] = state.AppVersion
+			payload["client_os"] = state.DeviceOS
+			payload["client_type"] = state.ClientType
+		}
+		writeJSON(w, http.StatusOK, payload)
 	})
 	registerAPI(mux, provider.get)
 	protocols := new(http.Protocols)
@@ -150,7 +158,8 @@ func loadState(path, sessionKey string) (authState, error) {
 			return authState{}, err
 		}
 		applyDesktopProfile(&state, "")
-		state.AppVersion = appVersion
+		state.DataDir = os.Getenv("TELEAGENT_DATA_DIR")
+		state.AppVersion = detectAppVersion(state.DataDir)
 		return state, nil
 	}
 	if webTokenPath := os.Getenv(webTokenFileEnv); webTokenPath != "" {
@@ -284,12 +293,32 @@ func buildUpstreamBody(req chatRequest) ([]byte, error) {
 		body["chat_template_kwargs"] = json.RawMessage(req.ChatTemplateKwargs)
 	}
 	body["tool_stream"] = true
+	streamOptions := map[string]any{"include_usage": true}
 	if len(req.StreamOptions) > 0 {
-		body["stream_options"] = json.RawMessage(req.StreamOptions)
-	} else {
-		body["stream_options"] = map[string]any{"include_usage": true}
+		var clientOptions map[string]any
+		if json.Unmarshal(req.StreamOptions, &clientOptions) == nil {
+			for key, value := range clientOptions {
+				streamOptions[key] = value
+			}
+		}
+		streamOptions["include_usage"] = true
 	}
-	return json.Marshal(body)
+	body["stream_options"] = streamOptions
+	return marshalSortedJSON(body)
+}
+
+func marshalSortedJSON(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return json.Marshal(decoded)
 }
 
 func normalizeContent(raw json.RawMessage) (any, error) {
@@ -304,8 +333,8 @@ func normalizeContent(raw json.RawMessage) (any, error) {
 	return nil, errors.New("unsupported content")
 }
 
-func proxyChat(w http.ResponseWriter, r *http.Request, state authState, body []byte, stream bool) {
-	resp, err := signedRequest(r, state, http.MethodPost, chatPath, body)
+func proxyChat(w http.ResponseWriter, r *http.Request, state authState, body []byte, stream bool, load func() (authState, error)) {
+	resp, err := signedRequest(r, state, http.MethodPost, chatPath, body, load)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream unavailable"})
 		return
@@ -313,6 +342,9 @@ func proxyChat(w http.ResponseWriter, r *http.Request, state authState, body []b
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 		return
@@ -368,11 +400,17 @@ var upstreamClient = &http.Client{Transport: &http.Transport{
 	ResponseHeaderTimeout: 120 * time.Second,
 }}
 
-func signedRequest(r *http.Request, state authState, method, path string, body []byte) (*http.Response, error) {
+func signedRequest(r *http.Request, state authState, method, path string, body []byte, load func() (authState, error)) (*http.Response, error) {
+	return doUpstream(r.Context(), state, func(current authState) (*http.Request, error) {
+		return buildSignedRequest(r.Context(), current, method, path, body)
+	}, load)
+}
+
+func buildSignedRequest(ctx context.Context, state authState, method, path string, body []byte) (*http.Request, error) {
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	nonce := newUUID()
 	headers := sign(state, method, path, body, timestamp, nonce, state.AppVersion)
-	req, err := http.NewRequestWithContext(r.Context(), method, upstreamHost+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, upstreamHost+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -395,11 +433,12 @@ func signedRequest(r *http.Request, state authState, method, path string, body [
 	if client == "desktop" && method == http.MethodPost && path == chatPath {
 		setOfficialChatHeaders(req, state, body, timestamp, nonce)
 	} else {
+		req.Header.Set("User-Agent", "super-agent-go/1.0")
 		req.Header.Set("X-OS-Type", osType)
 		req.Header.Set("X-Device-Os", deviceOS)
 		req.Header.Set("X-Teleai-Client-Type", client)
 	}
-	return upstreamClient.Do(req)
+	return req, nil
 }
 
 func setOfficialChatHeaders(req *http.Request, state authState, body []byte, timestamp, nonce string) {
@@ -407,12 +446,12 @@ func setOfficialChatHeaders(req *http.Request, state authState, body []byte, tim
 	if version == "" {
 		version = appVersion
 	}
-	sessionID := sessionIDForBody(body)
+	sessionID := sessionIDForState(state, body)
 	req.Header.Set("User-Agent", clientUserAgent)
 	req.Header.Set("Authorization", "Bearer "+clientBearer)
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Connection", "keep-alive")
-	req.Header.Set("X-Route-Target", routeTarget)
+	req.Header.Set("X-Route-Target", routeTargetValue())
 	req.Header.Set("X-Device-Os", state.OSType)
 	req.Header.Set("X-Device-Os-Version", state.OSVersion)
 	req.Header.Set("X-App-Version", version)
@@ -420,10 +459,10 @@ func setOfficialChatHeaders(req *http.Request, state authState, body []byte, tim
 	req.Header.Set("X-Teleai-Run-Unit-Type", "agent_loop")
 	req.Header.Set("X-Teleai-Root-Session-Id", sessionID)
 	req.Header.Set("X-Session-Id", sessionID)
-	req.Header.Set("X-Teleai-Query-Id", "q_"+newULID())
+	req.Header.Set("X-Teleai-Query-Id", "q_"+newUUIDv7())
 	req.Header.Set("X-Teleai-Upstream-Request-Id", newUUID())
-	req.Header.Set("X-Request-Id", newULID())
-	req.Header.Set("X-Message-Id", "msg_"+newULID())
+	req.Header.Set("X-Request-Id", newUUIDv7())
+	req.Header.Set("X-Message-Id", "msg_"+newUUIDv7())
 	req.Header.Set("X-Nonce", nonce)
 	req.Header.Set("X-Timestamp", timestamp)
 	req.Header.Set("X-Superagent-Forward-Control-Client-Type", state.ClientType)
@@ -432,10 +471,18 @@ func setOfficialChatHeaders(req *http.Request, state authState, body []byte, tim
 	req.Header.Set("X-Superagent-Forward-Control-Device-Os", state.DeviceOS)
 	req.Header.Set("X-Superagent-Forward-Control-Device-Os-Version", state.OSVersion)
 	req.Header.Set("X-Superagent-Forward-Experience-Improvement", "true")
-	req.Header.Set("X-Superagent-Forward-Task-Id", newULID())
+	req.Header.Set("X-Superagent-Forward-Task-Id", newUUIDv7())
 }
 
 func sessionIDForBody(body []byte) string {
+	return sessionIDForScope("", body)
+}
+
+func sessionIDForState(state authState, body []byte) string {
+	return sessionIDForScope(sessionScope(state), body)
+}
+
+func sessionIDForScope(scope string, body []byte) string {
 	var req struct {
 		Messages []struct {
 			Role    string          `json:"role"`
@@ -443,6 +490,8 @@ func sessionIDForBody(body []byte) string {
 		} `json:"messages"`
 	}
 	h := sha256.New()
+	h.Write([]byte(scope))
+	h.Write([]byte{0})
 	if json.Unmarshal(body, &req) == nil {
 		for _, m := range req.Messages {
 			if m.Role != "system" && m.Role != "user" {
@@ -459,12 +508,52 @@ func sessionIDForBody(body []byte) string {
 	}
 	sum := h.Sum(nil)
 	if len(req.Messages) == 0 {
-		return "ses_" + baseN(newNonce(), sessionAlphabet, 22)
+		return newSessionID()
 	}
-	return "ses_" + baseN(string(sum), sessionAlphabet, 22)
+	return "ses_" + hex.EncodeToString(sum[:6]) + baseN(string(sum[6:]), sessionAlphabet, 14)
 }
 
-func newULID() string {
+func newSessionID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "ses_" + hex.EncodeToString(b[:6]) + baseN(string(b[6:]), sessionAlphabet, 14)
+}
+
+func sessionScope(state authState) string {
+	if scope := jwtAccountScope(state.Token); scope != "" {
+		return scope
+	}
+	if state.DeviceID != "" {
+		return state.DeviceID
+	}
+	return state.InstallID
+}
+
+func jwtAccountScope(token string) string {
+	if tenantEnd := strings.Index(token, ":"); tenantEnd >= 0 {
+		token = token[tenantEnd+1:]
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	for _, key := range []string{"userId", "accountId", "sub"} {
+		if value, ok := claims[key].(string); ok && value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func newUUIDv7() string {
 	var b [16]byte
 	ms := uint64(time.Now().UnixMilli())
 	for i := 5; i >= 0; i-- {
@@ -472,7 +561,9 @@ func newULID() string {
 		ms >>= 8
 	}
 	_, _ = rand.Read(b[6:])
-	return baseN(string(b[:]), ulidAlphabet, 26)
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func baseN(data string, alphabet string, width int) string {
@@ -533,6 +624,28 @@ func newNonce() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+func routeTargetValue() string {
+	if value := strings.TrimSpace(os.Getenv("TELEAGENT_ROUTE_TARGET")); value != "" {
+		return value
+	}
+	raw := strings.TrimSpace(os.Getenv("TELEAGENT_TOOLS_PROVIDER_CONTENT"))
+	if raw != "" {
+		var providers map[string]struct {
+			Headers map[string]string `json:"headers"`
+		}
+		if json.Unmarshal([]byte(raw), &providers) == nil {
+			for _, provider := range providers {
+				for key, value := range provider.Headers {
+					if strings.EqualFold(key, "X-Route-Target") && strings.TrimSpace(value) != "" {
+						return strings.TrimSpace(value)
+					}
+				}
+			}
+		}
+	}
+	return routeTarget
 }
 
 func acceptsSSE(r *http.Request) bool {

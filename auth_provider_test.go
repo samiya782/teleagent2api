@@ -50,9 +50,12 @@ func TestDesktopTokenPathsRejectsOwnerTraversal(t *testing.T) {
 }
 
 func TestDesktopAppVersion(t *testing.T) {
+	t.Setenv("TELEAGENT_APP_VERSION", "")
+	t.Setenv("SUPER_AGENT_APP_VERSION", "")
 	for input, want := range map[string]string{
 		`{"lastVersion":"3.2.0"}`:        "3.2.0",
-		`{"lastVersion":"3.2.0-rc.1"}`:   appVersion,
+		`{"lastVersion":"3.2.0-rc.1"}`:   "3.2.0-rc.1",
+		`{"lastVersion":"3.4.0-rc.1"}`:   "3.4.0-rc.1",
 		`{"lastVersion":"../../secret"}`: appVersion,
 		`not json`:                       appVersion,
 	} {

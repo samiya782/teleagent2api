@@ -100,6 +100,7 @@ func loadDesktopFrom(roots []string) (desktopSource, error) {
 				last = errors.New("incomplete desktop auth state")
 				continue
 			}
+			state.DataDir = filepath.Dir(filepath.Dir(tokenPath))
 			exp, valid := jwtExpiry(state.Token)
 			if !valid {
 				last = errors.New("invalid owner token")
@@ -155,31 +156,7 @@ func validOwnerDir(owner string) bool {
 }
 
 func desktopAppVersion(root string) string {
-	raw, err := os.ReadFile(filepath.Join(root, "updater.json"))
-	if err != nil {
-		return appVersion
-	}
-	var updater struct {
-		LastVersion string `json:"lastVersion"`
-	}
-	if json.Unmarshal(raw, &updater) != nil {
-		return appVersion
-	}
-	parts := strings.Split(strings.TrimSpace(updater.LastVersion), ".")
-	if len(parts) != 3 {
-		return appVersion
-	}
-	for _, part := range parts {
-		if part == "" {
-			return appVersion
-		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return appVersion
-			}
-		}
-	}
-	return updater.LastVersion
+	return detectAppVersion(root)
 }
 
 type authProvider struct {

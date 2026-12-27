@@ -15,6 +15,15 @@ import (
 
 const refreshPath = apiPrefix + "/cowork/auth/token-refresh"
 
+var refreshClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          4,
+	IdleConnTimeout:       30 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}}
+
 func startRenewal() {
 	if refreshDisabled() {
 		fmt.Fprintln(os.Stderr, "token refresh disabled")
@@ -45,7 +54,7 @@ func runRenewal() {
 		fmt.Fprintf(os.Stderr, "token refresh skipped: %s\n", redactSecrets(err.Error()))
 		return
 	}
-	status, err := renewDesktop(context.Background(), src, nil, time.Now(), upstreamHost)
+	status, err := renewDesktop(context.Background(), src, refreshClient, time.Now(), upstreamHost)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "token refresh failed: %s\n", redactSecrets(err.Error()))
 		return
@@ -129,7 +138,7 @@ func requestRefresh(ctx context.Context, client *http.Client, base string, state
 
 func postRefresh(ctx context.Context, client *http.Client, base string, state authState, signed bool) (int, []byte, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = refreshClient
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -139,6 +148,8 @@ func postRefresh(ctx context.Context, client *http.Client, base string, state au
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("User-Agent", webUserAgent(state))
 	if signed {
 		timestamp := fmt.Sprintf("%d", time.Now().Unix())
 		nonce := newUUID()
@@ -180,6 +191,17 @@ func postRefresh(ctx context.Context, client *http.Client, base string, state au
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, body, nil
+}
+
+func webUserAgent(state authState) string {
+	if value := strings.TrimSpace(os.Getenv("TELEAGENT_WEB_USER_AGENT")); value != "" {
+		return value
+	}
+	platform := "X11; Linux x86_64"
+	if strings.EqualFold(state.DeviceOS, "windows") || strings.EqualFold(state.OSType, "Windows") {
+		platform = "Windows NT 10.0; Win64; x64"
+	}
+	return "Mozilla/5.0 (" + platform + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
 }
 
 func parseRefresh(body []byte, now time.Time) (string, time.Time, *time.Time, int, error) {

@@ -21,13 +21,14 @@ const (
 )
 
 func registerAPI(mux *http.ServeMux, load func() (authState, error)) {
+	registerMediaAPI(mux, load)
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
 		state, err := load()
 		if err != nil {
 			writeAPIError(w, chatAPI, http.StatusUnauthorized, "auth state unavailable")
 			return
 		}
-		serveModels(w, r, state)
+		serveModels(w, r, state, load)
 	})
 	for path, format := range map[string]apiFormat{
 		"/v1/chat/completions": chatAPI, "/v1/messages": messagesAPI,
@@ -67,10 +68,10 @@ func registerAPI(mux *http.ServeMux, load func() (authState, error)) {
 				return
 			}
 			if format == chatAPI {
-				proxyChat(w, r, state, upstream, req.Stream || acceptsSSE(r))
+				proxyChat(w, r, state, upstream, req.Stream || acceptsSSE(r), load)
 				return
 			}
-			proxyCompatible(w, r, state, req, upstream, format)
+			proxyCompatible(w, r, state, req, upstream, format, load)
 		})
 	}
 }
@@ -94,31 +95,39 @@ func writeAPIError(w http.ResponseWriter, format apiFormat, status int, detail s
 	writeJSON(w, status, payload)
 }
 
-func serveModels(w http.ResponseWriter, r *http.Request, state authState) {
-	resp, err := signedRequest(r, state, http.MethodGet, apiPrefix+"/api/v1/model-options?language=zh-CN", nil)
-	if err != nil {
-		writeAPIError(w, chatAPI, http.StatusBadGateway, "model directory unavailable")
-		return
-	}
-	defer resp.Body.Close()
-	var catalog struct {
-		Code int
-		Data struct {
-			Models []struct {
-				Model       string
-				DisplayName string `json:"display_name"`
-				Description string
+func serveModels(w http.ResponseWriter, r *http.Request, state authState, load func() (authState, error)) {
+	catalogModels, ok := localCatalogModels(state.DataDir)
+	if !ok {
+		resp, err := signedRequest(r, state, http.MethodGet, apiPrefix+"/api/v1/model-options?language=zh-CN", nil, load)
+		if err != nil {
+			writeAPIError(w, chatAPI, http.StatusBadGateway, "model directory unavailable")
+			return
+		}
+		defer resp.Body.Close()
+		var catalog struct {
+			Code int
+			Data struct {
+				Models []struct {
+					Model       string `json:"model"`
+					DisplayName string `json:"display_name"`
+					Description string `json:"description"`
+				} `json:"models"`
 			}
 		}
-	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&catalog) != nil || catalog.Code != 0 || catalog.Data.Models == nil {
-		writeAPIError(w, chatAPI, http.StatusBadGateway, "model directory unavailable")
-		return
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&catalog) != nil || catalog.Code != 0 || catalog.Data.Models == nil {
+			writeAPIError(w, chatAPI, http.StatusBadGateway, "model directory unavailable")
+			return
+		}
+		for _, model := range catalog.Data.Models {
+			catalogModels = append(catalogModels, catalogModel{
+				Model: model.Model, DisplayName: model.DisplayName, Description: model.Description,
+			})
+		}
 	}
 	anthropic := r.Header.Get("anthropic-version") != "" || r.Header.Get("x-api-key") != ""
 	codex := r.URL.Query().Get("format") == "codex"
-	models := make([]fields, 0, len(catalog.Data.Models))
-	for _, model := range catalog.Data.Models {
+	models := make([]fields, 0, len(catalogModels))
+	for _, model := range catalogModels {
 		if model.Model == "" {
 			continue
 		}
@@ -147,6 +156,17 @@ func serveModels(w http.ResponseWriter, r *http.Request, state authState) {
 		}
 		writeJSON(w, http.StatusOK, page)
 		return
+	}
+	seen := make(map[string]bool, len(models))
+	for _, item := range models {
+		if id, ok := item["id"].(string); ok {
+			seen[id] = true
+		}
+	}
+	for _, item := range mediaModels() {
+		if id, ok := item["id"].(string); ok && !seen[id] {
+			models = append(models, item)
+		}
 	}
 	writeJSON(w, http.StatusOK, fields{"object": "list", "data": models})
 }
